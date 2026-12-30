@@ -32,7 +32,7 @@ BOOL APIENTRY DllMain(HMODULE hinstDLL, DWORD fdwReason, LPVOID) {
         const wchar_t* exeName = GetExeBaseName(exePath, MAX_PATH);
         HMODULE exeModule = GetModuleHandleW(nullptr);
 
-        LogInfo("COH2-Fixing v1.1.0 loaded into \"%ls\" (PID=%lu)", exeName, GetCurrentProcessId());
+        LogInfo("COH2-Fixing v1.1.1 loaded into \"%ls\" (PID=%lu)", exeName, GetCurrentProcessId());
         LogInfo(
             "Config: FixKeyboardLayout=%d FixMinimizedSleep=%d (%u ms) FixNetQueueRecovery=%d (%u s) FixStickyAlt=%d "
             "NoReflections=%d ShadowSize=%u CubeShadowSize=%u NoShadows=%d NoDisplacement=%d DisableAlienFX=%d "

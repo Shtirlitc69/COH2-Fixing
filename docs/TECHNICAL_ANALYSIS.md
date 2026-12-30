@@ -93,9 +93,9 @@ Windows refuses to unload the **currently active** keyboard layout, so players w
 
 ---
 
-## Hidden Engine Command-Line Flags *(v1.1.0)*
+## Hidden Engine Command-Line Flags *(v1.1.0, fixed in v1.1.1)*
 
-`Plat::CmdLine::Init` (RVA `0x00AF9900`) calls `KERNEL32.dll!GetCommandLineW` (`0x00AF9939`) and parses flags via `HasCommandLineFlag` (`0x00AF8280`) and `GetCommandLineInt` (`0x00AF8640`). Verified GPU-saving flags injected cleanly by `COH2-Fixing`:
+`RelicCoH2.exe`'s CRT entry (`WinMainCRTStartup`, entry `0x01B75098`) calls `api-ms-win-crt-runtime-l1-1-0.dll!_get_narrow_winmain_command_line` (IAT RVA `0x01EB1B60`, call at `0x01B789D4`) to supply `WinMain`'s `lpCmdLine` (which feeds `RUN-OPTIONS` and flag parsing via `HasCommandLineFlag` at `0x00AF8280` / `GetCommandLineInt` at `0x00AF8640`). Hooking `_get_narrow_winmain_command_line` (alongside `GetCommandLineW` at `0x00AF9939` and `GetCommandLineA`) ensures all `[Graphics]` overrides are reliably injected:
 * `-noreflections` (`0x00DD18F4`)
 * `-shadowSize <N>` (`0x00BBDDB5`) / `-cubeShadowSize <N>` (`0x00BBDDD9`)
 * `-noshadows` (`0x00BBDCD9`)

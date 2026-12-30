@@ -6,7 +6,7 @@
 
 ---
 
-## Что исправляет v1.1.0
+## Что исправляет v1.1.1
 
 ### 1. Пропадает языковая панель и переключение раскладки Windows
 * **Причина:** при инициализации клавиатуры (`RelicCoH2.exe`, RVA `0x00B00E10`) игра вызывает `LoadKeyboardLayoutA("00000409", KLF_NOTELLSHELL)` для перемаппинга хоткеев, а затем **безусловно** вызывает `UnloadKeyboardLayout(usLayout)`, не проверяя, была ли английская (US) раскладка установлена у пользователя заранее. Если основной язык системы не английский (например, русский), Windows позволяет выгрузить `00000409`, в системе остаётся одна раскладка, индикатор языка пропадает, а `Alt+Shift` / `Win+Space` перестают работать.
@@ -26,8 +26,8 @@
 * **Причина:** функция `ResyncPressedKeys` (`RVA 0x00B02BD6`) опрашивает `GetAsyncKeyState` при возврате фокуса, когда пользователь ещё отпускает `Alt+Tab`, и защёлкивает левый `Alt` (вращение камеры) в состоянии «нажат».
 * **Решение:** сабклассинг окна `Plat::Window` + хук `USER32.dll!GetAsyncKeyState`: при потере фокуса отправляется синтетический `WM_KEYUP` / `WM_SYSKEYUP` для `VK_MENU`, а во время обработки `WM_SETFOCUS` / `WM_ACTIVATE` состояние `Alt` не подхватывается как зажатое.
 
-### 4. Скрытые параметры рендера из `[Graphics]` *(новое в v1.1.0)*
-* Автоматически дописывает реальные движковые флаги в командную строку через IAT-хуки `GetCommandLineW` / `GetCommandLineA` (если флаг не указан вручную в Steam):
+### 4. Скрытые параметры рендера из `[Graphics]` *(исправлено в v1.1.1)*
+* Автоматически дописывает реальные движковые флаги в командную строку через IAT-хуки `api-ms-win-crt-runtime-l1-1-0.dll!_get_narrow_winmain_command_line` (основной путь `WinMainCRTStartup`, RVA `0x01B789D4`), а также `GetCommandLineW` / `GetCommandLineA` (если флаг не указан вручную в Steam):
   * `-noreflections` — отключает двойной рендер отражений в воде.
   * `-shadowSize 1024 -cubeShadowSize 256` — фиксирует разрешение shadow map.
   * `-nodisplacement` — отключает displacement-деформацию.
@@ -42,7 +42,7 @@
 ## Установка и удаление
 
 ### Установка (готовый релиз)
-1. Скачайте `COH2-Fixing-v1.1.0.zip` со страницы [Releases](https://github.com/Shtirlitc69/COH2-Fixing/releases).
+1. Скачайте `COH2-Fixing-v1.1.1.zip` со страницы [Releases](https://github.com/Shtirlitc69/COH2-Fixing/releases).
 2. Распакуйте **`version.dll`** и **`coh2_fixing.ini`** в папку с `RelicCoH2.exe`, например:
    ```text
    ...\Steam\steamapps\common\Company of Heroes 2\

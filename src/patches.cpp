@@ -18,6 +18,7 @@ using FnUnloadKeyboardLayout = BOOL(WINAPI*)(HKL hkl);
 using FnSetProcessInformation = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
 using FnGetCommandLineW = LPWSTR(WINAPI*)();
 using FnGetCommandLineA = LPSTR(WINAPI*)();
+using FnGetNarrowWinMainCmdLine = char*(__cdecl*)();
 using FnCreateWindowExA = HWND(WINAPI*)(
     DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID
 );
@@ -41,11 +42,14 @@ FnUnloadKeyboardLayout g_origUnloadKeyboardLayout = nullptr;
 SRWLOCK g_cmdLock = SRWLOCK_INIT;
 FnGetCommandLineW g_origGetCommandLineW = nullptr;
 FnGetCommandLineA g_origGetCommandLineA = nullptr;
+FnGetNarrowWinMainCmdLine g_origGetNarrowWinMainCmdLine = nullptr;
 Config g_cmdCfg;
 bool g_cmdWBuilt = false;
 bool g_cmdABuilt = false;
+bool g_winMainCmdBuilt = false;
 wchar_t g_cmdLineW[kCmdLineBufLen] = {};
 char g_cmdLineA[kCmdLineBufLen] = {};
+char g_winMainCmdLine[kCmdLineBufLen] = {};
 
 // Sticky-Alt fix state
 FnCreateWindowExA g_origCreateWindowExA = nullptr;
@@ -177,10 +181,13 @@ void AppendFlagW(wchar_t* dst, size_t dstCount, const wchar_t* origCmd, const wc
     }
     const size_t curLen = wcslen(dst);
     const size_t addLen = wcslen(flagText);
-    if (curLen + 1 + addLen >= dstCount) {
+    const size_t needSep = (curLen > 0) ? 1 : 0;
+    if (curLen + needSep + addLen >= dstCount) {
         return;
     }
-    wcscat_s(dst, dstCount, L" ");
+    if (needSep) {
+        wcscat_s(dst, dstCount, L" ");
+    }
     wcscat_s(dst, dstCount, flagText);
     if (injected && injectedCount > 0) {
         const size_t injLen = wcslen(injected);
@@ -193,17 +200,57 @@ void AppendFlagW(wchar_t* dst, size_t dstCount, const wchar_t* origCmd, const wc
     }
 }
 
-void AppendFlagA(char* dst, size_t dstCount, const char* origCmd, const char* flagName, const char* flagText) {
+void AppendFlagA(char* dst, size_t dstCount, const char* origCmd, const char* flagName, const char* flagText, char* injected = nullptr, size_t injectedCount = 0) {
     if (ContainsIgnoreCaseA(origCmd, flagName)) {
         return;
     }
     const size_t curLen = strlen(dst);
     const size_t addLen = strlen(flagText);
-    if (curLen + 1 + addLen >= dstCount) {
+    const size_t needSep = (curLen > 0) ? 1 : 0;
+    if (curLen + needSep + addLen >= dstCount) {
         return;
     }
-    strcat_s(dst, dstCount, " ");
+    if (needSep) {
+        strcat_s(dst, dstCount, " ");
+    }
     strcat_s(dst, dstCount, flagText);
+    if (injected && injectedCount > 0) {
+        const size_t injLen = strlen(injected);
+        if (injLen + (injLen ? 1 : 0) + addLen < injectedCount) {
+            if (injLen > 0) {
+                strcat_s(injected, injectedCount, " ");
+            }
+            strcat_s(injected, injectedCount, flagText);
+        }
+    }
+}
+
+void BuildCmdOverridesA(char* dst, size_t dstCount, const char* orig, char* injected, size_t injectedCount) {
+    if (g_cmdCfg.noReflections) {
+        AppendFlagA(dst, dstCount, orig, "-noreflections", "-noreflections", injected, injectedCount);
+    }
+    if (g_cmdCfg.noShadows) {
+        AppendFlagA(dst, dstCount, orig, "-noshadows", "-noshadows", injected, injectedCount);
+    }
+    if (g_cmdCfg.shadowSize > 0) {
+        char buf[64] = {};
+        _snprintf_s(buf, 64, _TRUNCATE, "-shadowSize %u", g_cmdCfg.shadowSize);
+        AppendFlagA(dst, dstCount, orig, "-shadowSize", buf, injected, injectedCount);
+    }
+    if (g_cmdCfg.cubeShadowSize > 0) {
+        char buf[64] = {};
+        _snprintf_s(buf, 64, _TRUNCATE, "-cubeShadowSize %u", g_cmdCfg.cubeShadowSize);
+        AppendFlagA(dst, dstCount, orig, "-cubeShadowSize", buf, injected, injectedCount);
+    }
+    if (g_cmdCfg.noDisplacement) {
+        AppendFlagA(dst, dstCount, orig, "-nodisplacement", "-nodisplacement", injected, injectedCount);
+    }
+    if (g_cmdCfg.disableAlienFX) {
+        AppendFlagA(dst, dstCount, orig, "-disableAlienFX", "-disableAlienFX", injected, injectedCount);
+    }
+    if (g_cmdCfg.oldRainSplashes) {
+        AppendFlagA(dst, dstCount, orig, "-oldRainSplashes", "-oldRainSplashes", injected, injectedCount);
+    }
 }
 
 bool HasAnyCmdOverride(const Config& cfg) {
@@ -278,37 +325,40 @@ LPSTR WINAPI Hook_GetCommandLineA() {
             return orig;
         }
         strcpy_s(g_cmdLineA, kCmdLineBufLen, orig);
-
-        if (g_cmdCfg.noReflections) {
-            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-noreflections", "-noreflections");
-        }
-        if (g_cmdCfg.noShadows) {
-            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-noshadows", "-noshadows");
-        }
-        if (g_cmdCfg.shadowSize > 0) {
-            char buf[64] = {};
-            _snprintf_s(buf, 64, _TRUNCATE, "-shadowSize %u", g_cmdCfg.shadowSize);
-            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-shadowSize", buf);
-        }
-        if (g_cmdCfg.cubeShadowSize > 0) {
-            char buf[64] = {};
-            _snprintf_s(buf, 64, _TRUNCATE, "-cubeShadowSize %u", g_cmdCfg.cubeShadowSize);
-            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-cubeShadowSize", buf);
-        }
-        if (g_cmdCfg.noDisplacement) {
-            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-nodisplacement", "-nodisplacement");
-        }
-        if (g_cmdCfg.disableAlienFX) {
-            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-disableAlienFX", "-disableAlienFX");
-        }
-        if (g_cmdCfg.oldRainSplashes) {
-            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-oldRainSplashes", "-oldRainSplashes");
-        }
-
+        char injected[512] = {};
+        BuildCmdOverridesA(g_cmdLineA, kCmdLineBufLen, orig, injected, sizeof(injected));
         g_cmdABuilt = true;
+        if (injected[0] != '\0') {
+            LogInfo("CmdLineOverrides (A): injected [%s]", injected);
+        }
     }
     ReleaseSRWLockExclusive(&g_cmdLock);
     return g_cmdLineA;
+}
+
+char* __cdecl Hook_GetNarrowWinMainCommandLine() {
+    char* orig = g_origGetNarrowWinMainCmdLine ? g_origGetNarrowWinMainCmdLine() : nullptr;
+    const char* safeOrig = orig ? orig : "";
+
+    AcquireSRWLockExclusive(&g_cmdLock);
+    if (!g_winMainCmdBuilt) {
+        if (strlen(safeOrig) >= kCmdLineBufLen) {
+            ReleaseSRWLockExclusive(&g_cmdLock);
+            LogWarn("CmdLineOverrides (WinMain): original command line too long; skipping");
+            return orig;
+        }
+        strcpy_s(g_winMainCmdLine, kCmdLineBufLen, safeOrig);
+        char injected[512] = {};
+        BuildCmdOverridesA(g_winMainCmdLine, kCmdLineBufLen, safeOrig, injected, sizeof(injected));
+        g_winMainCmdBuilt = true;
+        if (injected[0] != '\0') {
+            LogInfo("CmdLineOverrides (WinMain): injected [%s]", injected);
+        } else {
+            LogInfo("CmdLineOverrides (WinMain): all enabled flags already present in command line");
+        }
+    }
+    ReleaseSRWLockExclusive(&g_cmdLock);
+    return g_winMainCmdLine;
 }
 
 LRESULT CallOrigGameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -604,7 +654,26 @@ void ApplyCommandLineOverrides(HMODULE exeModule, const Config& cfg) {
         LogWarn("CmdLineOverrides: KERNEL32.dll!GetCommandLineA not found in IAT");
     }
 
-    LogInfo("CmdLineOverrides: active (GetCommandLineW=%d, GetCommandLineA=%d)", hookedW ? 1 : 0, hookedA ? 1 : 0);
+    void* origWinMain = nullptr;
+    bool hookedWinMain = HookModuleIAT(
+        exeModule,
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_get_narrow_winmain_command_line",
+        reinterpret_cast<void*>(&Hook_GetNarrowWinMainCommandLine),
+        &origWinMain
+    );
+    if (hookedWinMain) {
+        g_origGetNarrowWinMainCmdLine = reinterpret_cast<FnGetNarrowWinMainCmdLine>(origWinMain);
+    } else {
+        LogWarn("CmdLineOverrides: api-ms-win-crt-runtime-l1-1-0.dll!_get_narrow_winmain_command_line not found in IAT");
+    }
+
+    LogInfo(
+        "CmdLineOverrides: active (WinMainCmd=%d, GetCommandLineW=%d, GetCommandLineA=%d)",
+        hookedWinMain ? 1 : 0,
+        hookedW ? 1 : 0,
+        hookedA ? 1 : 0
+    );
 }
 
 void ApplyStickyAltFix(HMODULE exeModule) {
