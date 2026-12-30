@@ -87,6 +87,17 @@ Config LoadConfig(HMODULE selfModule) {
         2,
         30
     );
+    cfg.fixStickyAlt = GetPrivateProfileIntW(L"Fixes", L"FixStickyAlt", 1, iniPath) != 0;
+
+    cfg.noReflections = GetPrivateProfileIntW(L"Graphics", L"NoReflections", 1, iniPath) != 0;
+    uint32_t shadowSize = static_cast<uint32_t>(GetPrivateProfileIntW(L"Graphics", L"ShadowSize", 1024, iniPath));
+    cfg.shadowSize = (shadowSize == 0) ? 0 : ClampU32(shadowSize, 256, 4096);
+    uint32_t cubeShadowSize = static_cast<uint32_t>(GetPrivateProfileIntW(L"Graphics", L"CubeShadowSize", 256, iniPath));
+    cfg.cubeShadowSize = (cubeShadowSize == 0) ? 0 : ClampU32(cubeShadowSize, 64, 1024);
+    cfg.noShadows = GetPrivateProfileIntW(L"Graphics", L"NoShadows", 0, iniPath) != 0;
+    cfg.noDisplacement = GetPrivateProfileIntW(L"Graphics", L"NoDisplacement", 1, iniPath) != 0;
+    cfg.disableAlienFX = GetPrivateProfileIntW(L"Graphics", L"DisableAlienFX", 1, iniPath) != 0;
+    cfg.oldRainSplashes = GetPrivateProfileIntW(L"Graphics", L"OldRainSplashes", 0, iniPath) != 0;
 
     cfg.disablePowerThrottling = GetPrivateProfileIntW(L"Performance", L"DisablePowerThrottling", 1, iniPath) != 0;
     cfg.highResTimer = GetPrivateProfileIntW(L"Performance", L"HighResTimer", 1, iniPath) != 0;
@@ -94,6 +105,13 @@ Config LoadConfig(HMODULE selfModule) {
     wchar_t prioBuf[64] = {};
     GetPrivateProfileStringW(L"Performance", L"ProcessPriority", L"above_normal", prioBuf, 64, iniPath);
     cfg.processPriority = ParsePriority(prioBuf);
+
+    uint32_t maxThreads = static_cast<uint32_t>(GetPrivateProfileIntW(L"Performance", L"MaxThreads", 0, iniPath));
+    if (maxThreads == 0 || maxThreads <= 8) {
+        cfg.maxThreads = 0;
+    } else {
+        cfg.maxThreads = ClampU32(maxThreads, 9, 64);
+    }
 
     cfg.enableLog = GetPrivateProfileIntW(L"General", L"EnableLog", 1, iniPath) != 0;
     return cfg;

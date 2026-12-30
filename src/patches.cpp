@@ -3,7 +3,12 @@
 #include "logger.h"
 #include "pattern_scan.h"
 
+#include <cctype>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <cwctype>
 #include <mmsystem.h>
 
 namespace {
@@ -11,8 +16,19 @@ namespace {
 using FnLoadKeyboardLayoutA = HKL(WINAPI*)(LPCSTR pwszKLID, UINT Flags);
 using FnUnloadKeyboardLayout = BOOL(WINAPI*)(HKL hkl);
 using FnSetProcessInformation = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+using FnGetCommandLineW = LPWSTR(WINAPI*)();
+using FnGetCommandLineA = LPSTR(WINAPI*)();
+using FnCreateWindowExA = HWND(WINAPI*)(
+    DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID
+);
+using FnCreateWindowExW = HWND(WINAPI*)(
+    DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID
+);
+using FnGetAsyncKeyState = SHORT(WINAPI*)(int vKey);
 
 constexpr size_t kMaxProtectedHkls = 64;
+constexpr size_t kCmdLineBufLen = 4096;
+constexpr LPARAM kSyntheticAltUpLParam = static_cast<LPARAM>(0xC0380001u);
 
 SRWLOCK g_hklLock = SRWLOCK_INIT;
 HKL g_protectedHkls[kMaxProtectedHkls] = {};
@@ -21,7 +37,62 @@ size_t g_protectedHklCount = 0;
 FnLoadKeyboardLayoutA g_origLoadKeyboardLayoutA = nullptr;
 FnUnloadKeyboardLayout g_origUnloadKeyboardLayout = nullptr;
 
+// Command-line override state
+SRWLOCK g_cmdLock = SRWLOCK_INIT;
+FnGetCommandLineW g_origGetCommandLineW = nullptr;
+FnGetCommandLineA g_origGetCommandLineA = nullptr;
+Config g_cmdCfg;
+bool g_cmdWBuilt = false;
+bool g_cmdABuilt = false;
+wchar_t g_cmdLineW[kCmdLineBufLen] = {};
+char g_cmdLineA[kCmdLineBufLen] = {};
+
+// Sticky-Alt fix state
+FnCreateWindowExA g_origCreateWindowExA = nullptr;
+FnCreateWindowExW g_origCreateWindowExW = nullptr;
+FnGetAsyncKeyState g_origGetAsyncKeyState = nullptr;
+WNDPROC g_origGameWndProc = nullptr;
+HWND g_gameHwnd = nullptr;
+bool g_isUnicodeWindow = false;
+volatile LONG g_inFocusActivation = 0;
+
 bool g_timerEnabled = false;
+
+bool ContainsIgnoreCaseA(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0]) {
+        return false;
+    }
+    const size_t nlen = strlen(needle);
+    for (const char* p = haystack; *p != '\0'; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0' &&
+               tolower(static_cast<unsigned char>(p[i])) == tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ContainsIgnoreCaseW(const wchar_t* haystack, const wchar_t* needle) {
+    if (!haystack || !needle || !needle[0]) {
+        return false;
+    }
+    const size_t nlen = wcslen(needle);
+    for (const wchar_t* p = haystack; *p != L'\0'; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] != L'\0' &&
+               towlower(static_cast<wint_t>(p[i])) == towlower(static_cast<wint_t>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
 
 bool ContainsHklLocked(HKL hkl) {
     for (size_t i = 0; i < g_protectedHklCount; ++i) {
@@ -98,6 +169,263 @@ BOOL WINAPI Hook_UnloadKeyboardLayout(HKL hkl) {
 
     LogInfo("Allowing UnloadKeyboardLayout(0x%p) for temporary layout", hkl);
     return g_origUnloadKeyboardLayout ? g_origUnloadKeyboardLayout(hkl) : TRUE;
+}
+
+void AppendFlagW(wchar_t* dst, size_t dstCount, const wchar_t* origCmd, const wchar_t* flagName, const wchar_t* flagText, wchar_t* injected, size_t injectedCount) {
+    if (ContainsIgnoreCaseW(origCmd, flagName)) {
+        return;
+    }
+    const size_t curLen = wcslen(dst);
+    const size_t addLen = wcslen(flagText);
+    if (curLen + 1 + addLen >= dstCount) {
+        return;
+    }
+    wcscat_s(dst, dstCount, L" ");
+    wcscat_s(dst, dstCount, flagText);
+    if (injected && injectedCount > 0) {
+        const size_t injLen = wcslen(injected);
+        if (injLen + (injLen ? 1 : 0) + addLen < injectedCount) {
+            if (injLen > 0) {
+                wcscat_s(injected, injectedCount, L" ");
+            }
+            wcscat_s(injected, injectedCount, flagText);
+        }
+    }
+}
+
+void AppendFlagA(char* dst, size_t dstCount, const char* origCmd, const char* flagName, const char* flagText) {
+    if (ContainsIgnoreCaseA(origCmd, flagName)) {
+        return;
+    }
+    const size_t curLen = strlen(dst);
+    const size_t addLen = strlen(flagText);
+    if (curLen + 1 + addLen >= dstCount) {
+        return;
+    }
+    strcat_s(dst, dstCount, " ");
+    strcat_s(dst, dstCount, flagText);
+}
+
+bool HasAnyCmdOverride(const Config& cfg) {
+    return cfg.noReflections || cfg.shadowSize > 0 || cfg.cubeShadowSize > 0 ||
+           cfg.noShadows || cfg.noDisplacement || cfg.disableAlienFX || cfg.oldRainSplashes;
+}
+
+LPWSTR WINAPI Hook_GetCommandLineW() {
+    LPWSTR orig = g_origGetCommandLineW ? g_origGetCommandLineW() : nullptr;
+    if (!orig) {
+        return orig;
+    }
+
+    AcquireSRWLockExclusive(&g_cmdLock);
+    if (!g_cmdWBuilt) {
+        if (wcslen(orig) >= kCmdLineBufLen) {
+            ReleaseSRWLockExclusive(&g_cmdLock);
+            LogWarn("CmdLineOverrides: original wide command line too long; skipping");
+            return orig;
+        }
+        wcscpy_s(g_cmdLineW, kCmdLineBufLen, orig);
+        wchar_t injected[512] = {};
+
+        if (g_cmdCfg.noReflections) {
+            AppendFlagW(g_cmdLineW, kCmdLineBufLen, orig, L"-noreflections", L"-noreflections", injected, 512);
+        }
+        if (g_cmdCfg.noShadows) {
+            AppendFlagW(g_cmdLineW, kCmdLineBufLen, orig, L"-noshadows", L"-noshadows", injected, 512);
+        }
+        if (g_cmdCfg.shadowSize > 0) {
+            wchar_t buf[64] = {};
+            _snwprintf_s(buf, 64, _TRUNCATE, L"-shadowSize %u", g_cmdCfg.shadowSize);
+            AppendFlagW(g_cmdLineW, kCmdLineBufLen, orig, L"-shadowSize", buf, injected, 512);
+        }
+        if (g_cmdCfg.cubeShadowSize > 0) {
+            wchar_t buf[64] = {};
+            _snwprintf_s(buf, 64, _TRUNCATE, L"-cubeShadowSize %u", g_cmdCfg.cubeShadowSize);
+            AppendFlagW(g_cmdLineW, kCmdLineBufLen, orig, L"-cubeShadowSize", buf, injected, 512);
+        }
+        if (g_cmdCfg.noDisplacement) {
+            AppendFlagW(g_cmdLineW, kCmdLineBufLen, orig, L"-nodisplacement", L"-nodisplacement", injected, 512);
+        }
+        if (g_cmdCfg.disableAlienFX) {
+            AppendFlagW(g_cmdLineW, kCmdLineBufLen, orig, L"-disableAlienFX", L"-disableAlienFX", injected, 512);
+        }
+        if (g_cmdCfg.oldRainSplashes) {
+            AppendFlagW(g_cmdLineW, kCmdLineBufLen, orig, L"-oldRainSplashes", L"-oldRainSplashes", injected, 512);
+        }
+
+        g_cmdWBuilt = true;
+        if (injected[0] != L'\0') {
+            LogInfo("CmdLineOverrides (W): injected [%ls]", injected);
+        } else {
+            LogInfo("CmdLineOverrides (W): all enabled flags already present in command line");
+        }
+    }
+    ReleaseSRWLockExclusive(&g_cmdLock);
+    return g_cmdLineW;
+}
+
+LPSTR WINAPI Hook_GetCommandLineA() {
+    LPSTR orig = g_origGetCommandLineA ? g_origGetCommandLineA() : nullptr;
+    if (!orig) {
+        return orig;
+    }
+
+    AcquireSRWLockExclusive(&g_cmdLock);
+    if (!g_cmdABuilt) {
+        if (strlen(orig) >= kCmdLineBufLen) {
+            ReleaseSRWLockExclusive(&g_cmdLock);
+            LogWarn("CmdLineOverrides: original ANSI command line too long; skipping");
+            return orig;
+        }
+        strcpy_s(g_cmdLineA, kCmdLineBufLen, orig);
+
+        if (g_cmdCfg.noReflections) {
+            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-noreflections", "-noreflections");
+        }
+        if (g_cmdCfg.noShadows) {
+            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-noshadows", "-noshadows");
+        }
+        if (g_cmdCfg.shadowSize > 0) {
+            char buf[64] = {};
+            _snprintf_s(buf, 64, _TRUNCATE, "-shadowSize %u", g_cmdCfg.shadowSize);
+            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-shadowSize", buf);
+        }
+        if (g_cmdCfg.cubeShadowSize > 0) {
+            char buf[64] = {};
+            _snprintf_s(buf, 64, _TRUNCATE, "-cubeShadowSize %u", g_cmdCfg.cubeShadowSize);
+            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-cubeShadowSize", buf);
+        }
+        if (g_cmdCfg.noDisplacement) {
+            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-nodisplacement", "-nodisplacement");
+        }
+        if (g_cmdCfg.disableAlienFX) {
+            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-disableAlienFX", "-disableAlienFX");
+        }
+        if (g_cmdCfg.oldRainSplashes) {
+            AppendFlagA(g_cmdLineA, kCmdLineBufLen, orig, "-oldRainSplashes", "-oldRainSplashes");
+        }
+
+        g_cmdABuilt = true;
+    }
+    ReleaseSRWLockExclusive(&g_cmdLock);
+    return g_cmdLineA;
+}
+
+LRESULT CallOrigGameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (!g_origGameWndProc) {
+        return g_isUnicodeWindow ? DefWindowProcW(hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
+    }
+    return g_isUnicodeWindow
+        ? CallWindowProcW(g_origGameWndProc, hwnd, msg, wParam, lParam)
+        : CallWindowProcA(g_origGameWndProc, hwnd, msg, wParam, lParam);
+}
+
+void SendSyntheticAltUp(HWND hwnd) {
+    if (!g_origGameWndProc || !hwnd) {
+        return;
+    }
+    CallOrigGameWndProc(hwnd, WM_KEYUP, VK_MENU, kSyntheticAltUpLParam);
+    CallOrigGameWndProc(hwnd, WM_SYSKEYUP, VK_MENU, kSyntheticAltUpLParam);
+}
+
+LRESULT CALLBACK Hook_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCDESTROY) {
+        LRESULT res = CallOrigGameWndProc(hwnd, msg, wParam, lParam);
+        if (hwnd == g_gameHwnd) {
+            g_gameHwnd = nullptr;
+            g_origGameWndProc = nullptr;
+        }
+        return res;
+    }
+
+    if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)) {
+        SendSyntheticAltUp(hwnd);
+        return CallOrigGameWndProc(hwnd, msg, wParam, lParam);
+    }
+
+    if (msg == WM_SETFOCUS || (msg == WM_ACTIVATE && LOWORD(wParam) != WA_INACTIVE)) {
+        InterlockedIncrement(&g_inFocusActivation);
+        LRESULT res = CallOrigGameWndProc(hwnd, msg, wParam, lParam);
+        InterlockedDecrement(&g_inFocusActivation);
+
+        if (g_origGetAsyncKeyState && (g_origGetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
+            SendSyntheticAltUp(hwnd);
+        }
+        return res;
+    }
+
+    return CallOrigGameWndProc(hwnd, msg, wParam, lParam);
+}
+
+void TrySubclassGameWindow(HWND hwnd, bool isPlatWindowClass) {
+    if (!hwnd || !isPlatWindowClass || g_gameHwnd != nullptr) {
+        return;
+    }
+
+    const bool isUni = IsWindowUnicode(hwnd) != FALSE;
+    LONG_PTR prev = isUni
+        ? SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hook_GameWndProc))
+        : SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hook_GameWndProc));
+    if (prev != 0) {
+        g_isUnicodeWindow = isUni;
+        g_origGameWndProc = reinterpret_cast<WNDPROC>(prev);
+        g_gameHwnd = hwnd;
+        LogInfo("StickyAltFix: subclassed game window HWND=0x%p (%s)", hwnd, isUni ? "W" : "A");
+    }
+}
+
+HWND WINAPI Hook_CreateWindowExA(
+    DWORD dwExStyle,
+    LPCSTR lpClassName,
+    LPCSTR lpWindowName,
+    DWORD dwStyle,
+    int X,
+    int Y,
+    int nWidth,
+    int nHeight,
+    HWND hWndParent,
+    HMENU hMenu,
+    HINSTANCE hInstance,
+    LPVOID lpParam
+) {
+    HWND hwnd = g_origCreateWindowExA
+        ? g_origCreateWindowExA(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam)
+        : nullptr;
+    if (hwnd && lpClassName && !IS_INTRESOURCE(lpClassName) && ContainsIgnoreCaseA(lpClassName, "Plat::Window")) {
+        TrySubclassGameWindow(hwnd, true);
+    }
+    return hwnd;
+}
+
+HWND WINAPI Hook_CreateWindowExW(
+    DWORD dwExStyle,
+    LPCWSTR lpClassName,
+    LPCWSTR lpWindowName,
+    DWORD dwStyle,
+    int X,
+    int Y,
+    int nWidth,
+    int nHeight,
+    HWND hWndParent,
+    HMENU hMenu,
+    HINSTANCE hInstance,
+    LPVOID lpParam
+) {
+    HWND hwnd = g_origCreateWindowExW
+        ? g_origCreateWindowExW(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam)
+        : nullptr;
+    if (hwnd && lpClassName && !IS_INTRESOURCE(lpClassName) && ContainsIgnoreCaseW(lpClassName, L"Plat::Window")) {
+        TrySubclassGameWindow(hwnd, true);
+    }
+    return hwnd;
+}
+
+SHORT WINAPI Hook_GetAsyncKeyState(int vKey) {
+    if (InterlockedCompareExchange(&g_inFocusActivation, 0, 0) != 0 &&
+        (vKey == VK_MENU || vKey == VK_LMENU || vKey == VK_RMENU)) {
+        return 0;
+    }
+    return g_origGetAsyncKeyState ? g_origGetAsyncKeyState(vKey) : 0;
 }
 
 bool PatchU32(uint8_t* address, uint32_t expectedOld, uint32_t newValue, const char* label, uintptr_t exeBase) {
@@ -237,6 +565,142 @@ void ApplyNetQueueRecoveryFix(HMODULE exeModule, const Config& cfg) {
         cfg.netQueueDecreaseTimeSec,
         "NetQueueRecoveryFix",
         reinterpret_cast<uintptr_t>(exeModule)
+    );
+}
+
+void ApplyCommandLineOverrides(HMODULE exeModule, const Config& cfg) {
+    if (!HasAnyCmdOverride(cfg)) {
+        LogInfo("CmdLineOverrides: no [Graphics] overrides enabled");
+        return;
+    }
+
+    g_cmdCfg = cfg;
+
+    void* origW = nullptr;
+    bool hookedW = HookModuleIAT(
+        exeModule,
+        "KERNEL32.dll",
+        "GetCommandLineW",
+        reinterpret_cast<void*>(&Hook_GetCommandLineW),
+        &origW
+    );
+    if (hookedW) {
+        g_origGetCommandLineW = reinterpret_cast<FnGetCommandLineW>(origW);
+    } else {
+        LogWarn("CmdLineOverrides: KERNEL32.dll!GetCommandLineW not found in IAT");
+    }
+
+    void* origA = nullptr;
+    bool hookedA = HookModuleIAT(
+        exeModule,
+        "KERNEL32.dll",
+        "GetCommandLineA",
+        reinterpret_cast<void*>(&Hook_GetCommandLineA),
+        &origA
+    );
+    if (hookedA) {
+        g_origGetCommandLineA = reinterpret_cast<FnGetCommandLineA>(origA);
+    } else {
+        LogWarn("CmdLineOverrides: KERNEL32.dll!GetCommandLineA not found in IAT");
+    }
+
+    LogInfo("CmdLineOverrides: active (GetCommandLineW=%d, GetCommandLineA=%d)", hookedW ? 1 : 0, hookedA ? 1 : 0);
+}
+
+void ApplyStickyAltFix(HMODULE exeModule) {
+    void* origCreateA = nullptr;
+    bool hookedCreateA = HookModuleIAT(
+        exeModule,
+        "USER32.dll",
+        "CreateWindowExA",
+        reinterpret_cast<void*>(&Hook_CreateWindowExA),
+        &origCreateA
+    );
+    if (hookedCreateA) {
+        g_origCreateWindowExA = reinterpret_cast<FnCreateWindowExA>(origCreateA);
+    }
+
+    void* origCreateW = nullptr;
+    bool hookedCreateW = HookModuleIAT(
+        exeModule,
+        "USER32.dll",
+        "CreateWindowExW",
+        reinterpret_cast<void*>(&Hook_CreateWindowExW),
+        &origCreateW
+    );
+    if (hookedCreateW) {
+        g_origCreateWindowExW = reinterpret_cast<FnCreateWindowExW>(origCreateW);
+    }
+
+    void* origAsyncKey = nullptr;
+    bool hookedAsyncKey = HookModuleIAT(
+        exeModule,
+        "USER32.dll",
+        "GetAsyncKeyState",
+        reinterpret_cast<void*>(&Hook_GetAsyncKeyState),
+        &origAsyncKey
+    );
+    if (hookedAsyncKey) {
+        g_origGetAsyncKeyState = reinterpret_cast<FnGetAsyncKeyState>(origAsyncKey);
+    }
+
+    LogInfo(
+        "StickyAltFix: active (CreateWindowExA=%d, CreateWindowExW=%d, GetAsyncKeyState=%d)",
+        hookedCreateA ? 1 : 0,
+        hookedCreateW ? 1 : 0,
+        hookedAsyncKey ? 1 : 0
+    );
+}
+
+void ApplyMaxThreadsFix(HMODULE exeModule, const Config& cfg) {
+    if (cfg.maxThreads <= 8) {
+        LogInfo("MaxThreadsFix: disabled (keeping default engine cap of 8)");
+        return;
+    }
+
+    static const uint8_t kPattern[] = {
+        0x3B, 0xC3,
+        0x0F, 0x4F, 0xC3,
+        0x83, 0xF8, 0x08,
+        0x7E, 0x0B,
+        0xB8, 0x08, 0x00, 0x00, 0x00,
+        0x48, 0x83, 0xC4, 0x20,
+        0x5B,
+        0xC3
+    };
+    static const char kMask[] = "xxxxxxxxxxxxxxxxxxxxx";
+
+    size_t matchCount = 0;
+    auto* match = static_cast<uint8_t*>(FindUniquePatternInTextSection(exeModule, kPattern, kMask, matchCount));
+    if (!match) {
+        LogWarn("MaxThreadsFix: pattern match failed (count=%zu); skipping", matchCount);
+        return;
+    }
+
+    uint8_t* cmpImm = match + 0x07;
+    uint8_t* movImm = match + 0x0B;
+    if (*cmpImm != 0x08 || *reinterpret_cast<const uint32_t*>(movImm) != 8u) {
+        LogWarn("MaxThreadsFix: unexpected cap bytes (cmp=%u, mov=%u); skipping", *cmpImm, *reinterpret_cast<const uint32_t*>(movImm));
+        return;
+    }
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(match, sizeof(kPattern), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        LogError("MaxThreadsFix: VirtualProtect failed (err=%lu)", GetLastError());
+        return;
+    }
+
+    *cmpImm = static_cast<uint8_t>(cfg.maxThreads);
+    *reinterpret_cast<uint32_t*>(movImm) = cfg.maxThreads;
+
+    DWORD dummy = 0;
+    VirtualProtect(match, sizeof(kPattern), oldProtect, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), match, sizeof(kPattern));
+
+    LogInfo(
+        "MaxThreadsFix: patched RVA 0x%llX (8 -> %u)",
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(match) - reinterpret_cast<uintptr_t>(exeModule)),
+        cfg.maxThreads
     );
 }
 

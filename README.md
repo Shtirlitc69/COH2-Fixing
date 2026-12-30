@@ -2,15 +2,15 @@
 
 Лёгкий open-source прокси-патч (`version.dll`) для **Company of Heroes 2** (Steam, x64, `RelicCoH2.exe` v4.0.24336.0), который исправляет старые движковые баги Relic без модификации файлов игры на диске.
 
-> **English summary:** Lightweight open-source `version.dll` proxy patch for *Company of Heroes 2* (Steam x64) that fixes Windows keyboard layout unloading on non-English systems and reduces alt-tab/minimized lockstep pacing spikes — without modifying `RelicCoH2.exe` or `.sga` archives on disk.
+> **English summary:** Lightweight open-source `version.dll` proxy patch for *Company of Heroes 2* (Steam x64) that fixes Windows keyboard layout unloading on non-English systems, sticky `Alt` after Alt-Tab, alt-tab/minimized lockstep pacing spikes, injects hidden GPU-saving render flags, and optionally unlocks the 8-thread engine cap — without modifying `RelicCoH2.exe` or `.sga` archives on disk.
 
 ---
 
-## Что исправляет v1.0.0
+## Что исправляет v1.1.0
 
 ### 1. Пропадает языковая панель и переключение раскладки Windows
 * **Причина:** при инициализации клавиатуры (`RelicCoH2.exe`, RVA `0x00B00E10`) игра вызывает `LoadKeyboardLayoutA("00000409", KLF_NOTELLSHELL)` для перемаппинга хоткеев, а затем **безусловно** вызывает `UnloadKeyboardLayout(usLayout)`, не проверяя, была ли английская (US) раскладка установлена у пользователя заранее. Если основной язык системы не английский (например, русский), Windows позволяет выгрузить `00000409`, в системе остаётся одна раскладка, индикатор языка пропадает, а `Alt+Shift` / `Win+Space` перестают работать.
-* **Решение:** IAT-хуки `USER32.dll!LoadKeyboardLayoutA` и `USER32.dll!UnloadKeyboardLayout` запоминают уже существующие раскладки (при старте DLL и перед вызовом `LoadKeyboardLayoutA`) и блокируют их выгрузку. Временная раскладка (если US-английской действительно не было) по-прежнему корректно выгружается.
+* **Решение:** IAT-хуки `USER32.dll!LoadKeyboardLayoutA` и `USER32.dll!UnloadKeyboardLayout` запоминают уже существующие раскладки (при старте DLL и перед вызовом `LoadKeyboardLayoutA`) и блокируют их выгрузку.
 
 ### 2. Ускорение / замедление («качели» скорости) в сети после Alt-Tab
 * **Причина:**
@@ -22,12 +22,27 @@
   * Отключение фонового троттлинга питания/таймеров Windows 10/11 (`SetProcessInformation` / `ProcessPowerThrottling`), `timeBeginPeriod(1)` и приоритет процесса `ABOVE_NORMAL`.
   * *Примечание:* если лагает/сворачивается другой игрок, lockstep-задержка на его стороне не лечится клиентским патчем.
 
+### 3. «Залипание» клавиши Alt после Alt+Tab *(новое в v1.1.0)*
+* **Причина:** функция `ResyncPressedKeys` (`RVA 0x00B02BD6`) опрашивает `GetAsyncKeyState` при возврате фокуса, когда пользователь ещё отпускает `Alt+Tab`, и защёлкивает левый `Alt` (вращение камеры) в состоянии «нажат».
+* **Решение:** сабклассинг окна `Plat::Window` + хук `USER32.dll!GetAsyncKeyState`: при потере фокуса отправляется синтетический `WM_KEYUP` / `WM_SYSKEYUP` для `VK_MENU`, а во время обработки `WM_SETFOCUS` / `WM_ACTIVATE` состояние `Alt` не подхватывается как зажатое.
+
+### 4. Скрытые параметры рендера из `[Graphics]` *(новое в v1.1.0)*
+* Автоматически дописывает реальные движковые флаги в командную строку через IAT-хуки `GetCommandLineW` / `GetCommandLineA` (если флаг не указан вручную в Steam):
+  * `-noreflections` — отключает двойной рендер отражений в воде.
+  * `-shadowSize 1024 -cubeShadowSize 256` — фиксирует разрешение shadow map.
+  * `-nodisplacement` — отключает displacement-деформацию.
+  * `-disableAlienFX` — отключает инициализацию RGB AlienFX.
+  * (Опционально `-noshadows` и `-oldRainSplashes`.)
+
+### 5. Опциональное снятие лимита 8 потоков *(новое в v1.1.0)*
+* `GetMaxThreads` (`RVA 0x00AFB2F0`) в движке жёстко режет пул потоков на `8`. Параметр `MaxThreads` (`9..64`, по умолчанию `0` = стандартные `8`) снимает этот лимит для современных многопоточных CPU.
+
 ---
 
 ## Установка и удаление
 
 ### Установка (готовый релиз)
-1. Скачайте `COH2-Fixing-v1.0.0.zip` со страницы [Releases](https://github.com/Shtirlitc69/COH2-Fixing/releases).
+1. Скачайте `COH2-Fixing-v1.1.0.zip` со страницы [Releases](https://github.com/Shtirlitc69/COH2-Fixing/releases).
 2. Распакуйте **`version.dll`** и **`coh2_fixing.ini`** в папку с `RelicCoH2.exe`, например:
    ```text
    ...\Steam\steamapps\common\Company of Heroes 2\
@@ -48,9 +63,18 @@
 | `[Fixes]` | `MinimizedSleepMs` | `5` | Значение `Sleep` в фоне (`1..50` мс) |
 | `[Fixes]` | `FixNetQueueRecovery` | `1` | Ускоряет спад раздутой сетевой очереди после лага |
 | `[Fixes]` | `NetQueueDecreaseTimeSec` | `4` | Интервал `PACKET_QUEUE_DECREASE_TIME` (`2..30` с, ванилла `10`) |
+| `[Fixes]` | `FixStickyAlt` | `1` | Сбрасывает «залипший» `Alt` при Alt+Tab |
+| `[Graphics]` | `NoReflections` | `1` | Добавляет `-noreflections` |
+| `[Graphics]` | `ShadowSize` | `1024` | Добавляет `-shadowSize N` (`0` = по умолчанию, `256..4096`) |
+| `[Graphics]` | `CubeShadowSize` | `256` | Добавляет `-cubeShadowSize N` (`0` = по умолчанию, `64..1024`) |
+| `[Graphics]` | `NoShadows` | `0` | Добавляет `-noshadows` |
+| `[Graphics]` | `NoDisplacement` | `1` | Добавляет `-nodisplacement` |
+| `[Graphics]` | `DisableAlienFX` | `1` | Добавляет `-disableAlienFX` |
+| `[Graphics]` | `OldRainSplashes` | `0` | Добавляет `-oldRainSplashes` |
 | `[Performance]` | `DisablePowerThrottling` | `1` | Отключает EcoQoS / троттлинг таймеров Windows 10/11 |
 | `[Performance]` | `HighResTimer` | `1` | Включает `timeBeginPeriod(1)` |
 | `[Performance]` | `ProcessPriority` | `above_normal` | Приоритет процесса: `normal` / `above_normal` / `high` |
+| `[Performance]` | `MaxThreads` | `0` | Снимает лимит `8` потоков (`0` = ванилла, `9..64`) |
 | `[General]` | `EnableLog` | `1` | Писать лог `coh2_fixing.log` |
 
 ---
@@ -65,20 +89,15 @@
 * `-lockMouse` — удерживает курсор внутри окна (актуально для 2+ мониторов).
 * `-nomovies` — пропускает вступительные ролики.
 * *(Флаг `-forceactive`, который часто советуют на форумах, в бинарнике CoH2 **не существует** — это остаток советов от первой части.)*
+* *(Избегайте `-notriplebuffer` вместе с включённым VSync на 60 Гц — двойная буферизация роняет FPS с 58 сразу до 30.)*
 
 ---
 
-## Советы по производительности CoH2 на современных ПК (Windows 10/11)
+## Заметки по производительности CoH2
 
-1. **DXVK (Vulkan-транслятор для DX11):** движок CoH2 сильно упирается в один поток при отрисовке DX11 draw-call'ов. Установка `d3d11.dll` + `dxgi.dll` из [DXVK](https://github.com/doitsujin/dxvk/releases) (x64) нередко заметно улучшает стабильность FPS и микрофризы на современных GPU. *(В отличие от `version.dll`, тестируйте DXVK на своей видеокарте.)*
-2. **Оптимизации для оконных игр (Windows 11):** *Параметры → Система → Дисплей → Графика → Изменить стандартные параметры графики → Оптимизации для оконных игр* (снижает задержку и улучшает frame pacing в `-window -fullwindow`).
-3. **Самые «тяжёлые» настройки графики:**
-   * `Shadows` (Medium вместо High/Ultra) — один из главных потребителей CPU/GPU.
-   * `SnowDetail` (1–2 вместо 3) — сильно просаживает FPS на зимних картах.
-   * `Physics` (Medium вместо High) — экономит время основного потока во время артиллерийских обстрелов.
-   * `AntiAliasing` (выкл. или драйверный пресет) — встроенный AA дорогой и мылит картинку.
-4. **Ограничение FPS:** в драйвере GPU можно выставить лимит чуть ниже частоты монитора для ровного времени кадра без скачков нагрузки на одно ядро.
-5. **Очистка «залипшего» Alt:** если после Alt-Tab камера крутится как при зажатом Alt, просто нажмите `Alt` один раз.
+* **DXVK (Vulkan) на NVIDIA Pascal / GPU-упоре:** по реальным замерам на ноутбуке *Ryzen 5 3550H + GTX 1050 3 GB* DXVK v3.2.1 оказался **медленнее нативного DX11** на ~4–5 FPS (уход в `Binding model: Legacy` и внутренняя подмена vendor ID в DXVK). DXVK имеет смысл тестировать прежде всего на CPU-ограниченных системах и AMD/Intel GPU, а при упоре в видеокарту лучше оставаться на нативном DX11.
+* **Скрытые параметры в `configuration_system.lua`:** даже при пресете «Средне» меню может оставлять включёнными `ambocclquality = 1` (SSAO), `reflections = 1` и `raindetail = 1`.
+* **Windows 11:** включите *Оптимизации для оконных игр* для лучшего frame pacing в `-window -fullwindow`.
 
 ---
 
@@ -99,14 +118,6 @@
 build.bat
 install.bat
 ```
-
-Или с нестандартным путём к игре:
-
-```bat
-install.bat "D:\Games\Steam\steamapps\common\Company of Heroes 2"
-```
-
----
 
 ## Техническая документация
 

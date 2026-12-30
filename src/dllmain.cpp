@@ -32,18 +32,28 @@ BOOL APIENTRY DllMain(HMODULE hinstDLL, DWORD fdwReason, LPVOID) {
         const wchar_t* exeName = GetExeBaseName(exePath, MAX_PATH);
         HMODULE exeModule = GetModuleHandleW(nullptr);
 
-        LogInfo("COH2-Fixing v1.0.0 loaded into \"%ls\" (PID=%lu)", exeName, GetCurrentProcessId());
+        LogInfo("COH2-Fixing v1.1.0 loaded into \"%ls\" (PID=%lu)", exeName, GetCurrentProcessId());
         LogInfo(
-            "Config: FixKeyboardLayout=%d FixMinimizedSleep=%d (%u ms) FixNetQueueRecovery=%d (%u s) "
-            "DisablePowerThrottling=%d HighResTimer=%d ProcessPriority=%d EnableLog=%d",
+            "Config: FixKeyboardLayout=%d FixMinimizedSleep=%d (%u ms) FixNetQueueRecovery=%d (%u s) FixStickyAlt=%d "
+            "NoReflections=%d ShadowSize=%u CubeShadowSize=%u NoShadows=%d NoDisplacement=%d DisableAlienFX=%d "
+            "OldRainSplashes=%d DisablePowerThrottling=%d HighResTimer=%d ProcessPriority=%d MaxThreads=%u EnableLog=%d",
             cfg.fixKeyboardLayout ? 1 : 0,
             cfg.fixMinimizedSleep ? 1 : 0,
             cfg.minimizedSleepMs,
             cfg.fixNetQueueRecovery ? 1 : 0,
             cfg.netQueueDecreaseTimeSec,
+            cfg.fixStickyAlt ? 1 : 0,
+            cfg.noReflections ? 1 : 0,
+            cfg.shadowSize,
+            cfg.cubeShadowSize,
+            cfg.noShadows ? 1 : 0,
+            cfg.noDisplacement ? 1 : 0,
+            cfg.disableAlienFX ? 1 : 0,
+            cfg.oldRainSplashes ? 1 : 0,
             cfg.disablePowerThrottling ? 1 : 0,
             cfg.highResTimer ? 1 : 0,
             cfg.processPriority,
+            cfg.maxThreads,
             cfg.enableLog ? 1 : 0
         );
 
@@ -52,8 +62,13 @@ BOOL APIENTRY DllMain(HMODULE hinstDLL, DWORD fdwReason, LPVOID) {
         }
 
         if (_wcsicmp(exeName, L"RelicCoH2.exe") == 0) {
+            ApplyCommandLineOverrides(exeModule, cfg);
+            if (cfg.fixStickyAlt) {
+                ApplyStickyAltFix(exeModule);
+            }
             ApplyMinimizedSleepFix(exeModule, cfg);
             ApplyNetQueueRecoveryFix(exeModule, cfg);
+            ApplyMaxThreadsFix(exeModule, cfg);
             ApplyPerformanceTweaks(cfg);
         } else {
             LogInfo("Host executable is not RelicCoH2.exe; skipping game-specific binary patches");

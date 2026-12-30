@@ -85,9 +85,51 @@ Windows refuses to unload the **currently active** keyboard layout, so players w
 
 ---
 
-## Additional Engine Observations (Potential Future Work)
+## Bug 3: Sticky `Alt` Key After Alt-Tab *(v1.1.0)*
 
-* **`SetThreadAffinityMask`** is invoked at RVA `0x00C91769` and `0x01703742` (plus `SetThreadIdealProcessor` at `0x014E5EF6`). Profiling thread placement on modern Intel hybrid (P/E-core) and AMD multi-CCD CPUs is a promising candidate for future releases.
-* **Single-threaded DX11 rendering**: `SPDx11` uses `CreateDXGIFactory1` / `D3D11CreateDevice` / `CreateSwapChain` (`0x00CC025C`). Using DXVK can offload draw-call overhead on modern GPUs.
-* **Sticky `Alt` key on Alt-Tab**: Left `Alt` is bound to camera rotation, and focus loss can leave the key state latched until `Alt` is tapped again.
-* **Memory / `GetLogicalProcessorInformation`**: wrapper at `0x00AFAF50` counts logical/physical cores and caches.
+* CoH2's `ResyncPressedKeys` (RVA `0x00B02BD6..0x00B02CA4`) iterates virtual keys `0..255` and calls `USER32.dll!GetAsyncKeyState` on focus changes.
+* When returning via `Alt+Tab`, `Alt` is often still physically down or released out-of-band, leaving camera rotation latched.
+* **Fix**: IAT-hook `CreateWindowExA` / `CreateWindowExW` to subclass the `Plat::Window` top-level window (auto-detecting `IsWindowUnicode`), send synthetic `WM_KEYUP` / `WM_SYSKEYUP` for `VK_MENU` (`lParam = 0xC0380001`) on `WM_KILLFOCUS` / `WA_INACTIVE`, and suppress `GetAsyncKeyState(VK_MENU / VK_LMENU / VK_RMENU)` during `WM_SETFOCUS` / `WM_ACTIVATE` handling.
+
+---
+
+## Hidden Engine Command-Line Flags *(v1.1.0)*
+
+`Plat::CmdLine::Init` (RVA `0x00AF9900`) calls `KERNEL32.dll!GetCommandLineW` (`0x00AF9939`) and parses flags via `HasCommandLineFlag` (`0x00AF8280`) and `GetCommandLineInt` (`0x00AF8640`). Verified GPU-saving flags injected cleanly by `COH2-Fixing`:
+* `-noreflections` (`0x00DD18F4`)
+* `-shadowSize <N>` (`0x00BBDDB5`) / `-cubeShadowSize <N>` (`0x00BBDDD9`)
+* `-noshadows` (`0x00BBDCD9`)
+* `-nodisplacement` (`0x009A0FCF`)
+* `-disableAlienFX` (`0x00AF2F80`)
+* `-oldRainSplashes` (`0x00B80E1E`)
+
+---
+
+## Hardcoded 8-Thread Cap in `GetMaxThreads` *(v1.1.0)*
+
+* Function at RVA `0x00AFB2F0..0x00AFB33A` reads logical cores and `-maxthreads`, then clamps the result to `[2, 8]`:
+
+```asm
+0x00afb316: cmp   eax, ebx
+0x00afb318: cmovg eax, ebx
+0x00afb31b: cmp   eax, 8
+0x00afb31e: jle   0x140afb32b
+0x00afb320: mov   eax, 8
+0x00afb325: add   rsp, 0x20
+0x00afb329: pop   rbx
+0x00afb32a: ret
+```
+
+* Unique `.text` pattern (1 match at RVA `0x00AFB316`):
+  `3B C3 0F 4F C3 83 F8 08 7E 0B B8 08 00 00 00 48 83 C4 20 5B C3`
+* Setting `MaxThreads=9..64` in `coh2_fixing.ini` updates both immediates (`+0x07` and `+0x0B`).
+
+---
+
+## Measured DXVK Note (GPU-Bound Hardware)
+
+Tested on *AMD Ryzen 5 3550H (4C/8T) + NVIDIA GeForce GTX 1050 (3 GB, driver 582.66, Vulkan 1.4.312)* with `DXVK v3.2.1` (x64):
+* Native DX11: Run 1 `28.38 / 40.38 / 58.94`, Run 2 `1.77 / 38.23 / 60.10`
+* DXVK v3.2.1: Run 1 `27.32 / 35.84 / 58.13`, Run 2 `1.71 / 34.88 / 59.06`
+* DXVK fell back to `Binding model: Legacy` on Pascal and spoofed AMD vendor ID (`0x1002`), causing a ~4–5 FPS regression on GPU-bound NVIDIA hardware.
+* Also note: launching with `-notriplebuffer` + VSync ON on a 60 Hz display causes hard 60 ↔ 30 FPS step-downs whenever frame time exceeds 16.67 ms.
